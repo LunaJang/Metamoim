@@ -334,6 +334,25 @@ void GroupApplier::applyRepLabel(const vector<OrgResult>& orgResults,
         return q;
     };
 
+    // Walk the lineage and look for the rank by name. The obvious spelling,
+    // getTaxIdAtRank(id, rank) != 0, does not work: that function walks up while the node is
+    // *below* the asked-for rank and otherwise returns the node it started from, so for a genus
+    // asked about species it hands back the genus and the test is true for every node that
+    // exists. It was written to find an ancestor, not to answer whether one is there, and with
+    // it the filter accepted everything -- 1,439,084 CAMI3 reads were relabelled at genus while
+    // the run reported nothing held back. Rank indices are no better: most strain nodes carry
+    // "no rank", so comparing depth would reject exactly the labels this is meant to keep.
+    static const auto hasAncestorAtRank =
+        [](const TaxonomyWrapper * tax, TaxID id, const std::string & rank) {
+            const TaxonNode * node = tax->taxonNode(id, true);
+            for (int depth = 0; node != nullptr && depth < 64; ++depth) {
+                if (rank == tax->getString(node->rankIdx)) { return true; }
+                if (node->taxId == node->parentTaxId) { break; }
+                node = tax->taxonNode(node->parentTaxId, true);
+            }
+            return false;
+        };
+
     // --apply-rank bounds how coarse a propagated label may be. A representative label is the
     // group's weighted majority LCA, so a group spanning two genera is labelled at family and
     // that label would be written to every unlabelled member -- a classification at family and
@@ -357,7 +376,7 @@ void GroupApplier::applyRepLabel(const vector<OrgResult>& orgResults,
             auto allowedIt = repAllowed.find(groupId);
             if (allowedIt == repAllowed.end()) {
                 const bool allowed =
-                    taxonomy->getTaxIdAtRank(repLabelIt->second, par.applyRank) != 0;
+                    hasAncestorAtRank(taxonomy, repLabelIt->second, par.applyRank);
                 allowedIt = repAllowed.emplace(groupId, allowed).first;
             }
             if (!allowedIt->second) {
