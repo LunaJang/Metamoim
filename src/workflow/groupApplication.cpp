@@ -31,6 +31,17 @@ void setGroupApplicationDefaults(LocalParameters & par){
     // whose authors say outright that estimating confidence from it is future work.
     // One number could not have meant the same thing in all three.
     par.minVoteScr = 0.0;
+
+    // "species", not "". A group's label is its members' weighted majority LCA, so a group that
+    // holds more than one species gets a label above species, and writing that to an unlabelled
+    // member buys sensitivity only at the ranks nobody is comparing on. On CAMI3 sample0 the
+    // whole effect of propagation was +0.0019 species F1 for Metabuli and +0.0034 for Kraken2,
+    // while the earlier arms that did best at strain were the ones whose groups were pure enough
+    // to carry a strain label. This branch tests the other half of that: write the label only
+    // when it is specific enough to be worth writing, and leave the read unclassified otherwise.
+    //
+    // --apply-rank "" restores the old behaviour, so the two arms differ in one flag.
+    par.applyRank = "species";
 }
 
 int groupApplication(int argc, const char **argv, const Command& command)

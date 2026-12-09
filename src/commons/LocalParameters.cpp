@@ -476,6 +476,22 @@ LocalParameters::LocalParameters() :
                     typeid(float),
                     (void *) &minVoteScr,
                     "^[0-9]+(\\.[0-9]+)?$"),
+        APPLY_RANK(APPLY_RANK_ID,
+                  "--apply-rank",
+                  "Deepest rank a propagated label may sit above. Empty to propagate any label.",
+                  "A group's label is the weighted majority LCA of its members, so a group whose\n"
+                  "              members disagree gets a label higher up the tree than any of them. That\n"
+                  "              label still counts as a classification at every rank at or above it,\n"
+                  "              which is how propagation can add sensitivity at phylum and class while\n"
+                  "              adding nothing a species-level comparison can use.\n"
+                  "              With this set, a representative label is written only when it lies at\n"
+                  "              the named rank or below -- tested as having an ancestor-or-self at that\n"
+                  "              rank, so strains and the no-rank nodes under a species qualify and\n"
+                  "              anything above it does not. Members keep their own labels either way;\n"
+                  "              this only decides what propagation is allowed to write.",
+                  typeid(std::string),
+                  (void *) &applyRank,
+                  ""),
         KRAKEN2_FORMAT(KRAKEN2_FORMAT_ID,
                   "--kraken2",
                   "Read --score-col as Kraken2's LCA mapping and score it.",
@@ -1023,6 +1039,7 @@ LocalParameters::LocalParameters() :
     groupApplication.push_back(&TAXID_COL);
     groupApplication.push_back(&WEIGHT_MODE);
     groupApplication.push_back(&KRAKEN2_FORMAT);
+    groupApplication.push_back(&APPLY_RANK);
 
     groupGeneration.push_back(&PARAM_MASK_RESIDUES);
     groupGeneration.push_back(&PARAM_MASK_PROBABILTY);

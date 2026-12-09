@@ -117,6 +117,7 @@ public:
     PARAMETER(COMMON_KMER_SPAN)
     PARAMETER(MAX_TMP_DISK)
     PARAMETER(MIN_VOTE_SCORE)
+    PARAMETER(APPLY_RANK)
     PARAMETER(SCORE_COL)
     PARAMETER(READID_COL)
     PARAMETER(TAXID_COL)
@@ -125,6 +126,7 @@ public:
     PARAMETER(KRAKEN2_FORMAT)
     int weightMode;
     bool kraken2Format;
+    std::string applyRank;
 
 
     // DB build parameters

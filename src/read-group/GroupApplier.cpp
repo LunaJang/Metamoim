@@ -334,10 +334,41 @@ void GroupApplier::applyRepLabel(const vector<OrgResult>& orgResults,
         return q;
     };
 
+    // --apply-rank bounds how coarse a propagated label may be. A representative label is the
+    // group's weighted majority LCA, so a group spanning two genera is labelled at family and
+    // that label would be written to every unlabelled member -- a classification at family and
+    // above, and nothing at species. Asking for an ancestor-or-self at the named rank is what
+    // makes strains and the no-rank nodes below a species pass while everything above fails;
+    // a rank-index comparison would have had to special-case "no rank", which is what most
+    // strain nodes carry.
+    //
+    // Cached per group: the lookup walks to the root and most groups cover many reads.
+    const bool limitRank = !par.applyRank.empty();
+    std::unordered_map<uint32_t, bool> repAllowed;
+    size_t suppressedReads = 0;
+    std::unordered_set<uint32_t> suppressedGroups;
+
     for (int queryIdx = 0; queryIdx < orgResults.size() ; queryIdx++){
         uint32_t groupId = groupMappingInfo[queryIdx];
         auto repLabelIt = repLabel.find(groupId);
         bool hasRepLabel = (repLabelIt != repLabel.end() && repLabelIt->second != 0);
+
+        if (hasRepLabel && limitRank) {
+            auto allowedIt = repAllowed.find(groupId);
+            if (allowedIt == repAllowed.end()) {
+                const bool allowed =
+                    taxonomy->getTaxIdAtRank(repLabelIt->second, par.applyRank) != 0;
+                allowedIt = repAllowed.emplace(groupId, allowed).first;
+            }
+            if (!allowedIt->second) {
+                hasRepLabel = false;
+                suppressedGroups.insert(groupId);
+                if (orgResults[queryIdx].label == 0
+                    || orgResults[queryIdx].score < par.minVoteScr) {
+                    suppressedReads++;
+                }
+            }
+        }
 
         if (hasRepLabel) {
             // --weight-mode says how a group's members are weighted when its label is
@@ -366,6 +397,12 @@ void GroupApplier::applyRepLabel(const vector<OrgResult>& orgResults,
         } else {
             queryList.emplace_back(makeQuery(0, orgResults[queryIdx].score, orgResults[queryIdx].name));
         }
+    }
+
+    if (limitRank) {
+        cout << "--apply-rank " << par.applyRank << ": " << suppressedGroups.size()
+             << " group(s) held a label above it, leaving " << suppressedReads
+             << " read(s) unlabelled that propagation would otherwise have written." << endl;
     }
 
     cout << "Writing updated classification file..." << endl;
