@@ -7,6 +7,9 @@
 #include <string>
 #include <iostream>
 #include <regex>
+#include <fstream>
+#include <unordered_map>
+#include <vector>
 #include <cstdint>
 #include <array>
 
@@ -801,8 +804,275 @@ char compareTaxon_hivExclusion(TaxID shot, TaxID target, CountAtRank & count){
     }
 }
 
+// gradeByCoverage -- grade a classification the way `grade` does, but split the reads by the
+// sequencing coverage of the genome they came from. It lived in Metabuli before the Metamoim
+// split and was lost with it; the `big_benchmark*` tree still holds its grade_cov.txt files.
+//
+// It shares this file with `grade` rather than getting its own, so that CountAtRank and the
+// compareTaxonAtRank_* verdicts are the same objects, not copies. The header comment at the
+// top of this file says what two copies of CountAtRank cost the last time they existed.
+static const float COV_BREAKS[] = {1.0f, 5.0f, 10.0f, 20.0f, 50.0f};
+static const char * const COV_LABELS[] = {"<1", "1-5", "5-10", "10-20", "20-50", "50+"};
+static const size_t N_COV_BINS = 6;
+
+static size_t covToBin(float coverage) {
+    for (size_t i = 0; i < N_COV_BINS - 1; ++i) {
+        if (coverage < COV_BREAKS[i]) {
+            return i;
+        }
+    }
+    return N_COV_BINS - 1;
+}
+
+struct GradeByCovResult {
+    // bin -> rank -> counts. A (bin, rank) that no read reached stays absent, so the printer
+    // can tell "no reads here" from "no true positives here" instead of dividing 0 by 0.
+    std::array<std::unordered_map<std::string, CountAtRank>, N_COV_BINS> bin2rank;
+};
+
+void setGradeByCoverageDefault(LocalParameters & par) {
+    par.readIdCol = 1;
+    par.taxidCol = 2;
+    par.verbosity = 2;
+    par.testRank = "";
+    par.testType = "gtdb";
+}
+
+int gradeByCoverage(int argc, const char **argv, const Command & command) {
+    LocalParameters & par = LocalParameters::getLocalInstance();
+    setGradeByCoverageDefault(par);
+    par.parseParameters(argc, argv, command, false, Parameters::PARSE_ALLOW_EMPTY, 0);
+
+    const string readClassificationFileList = par.filenames[0];
+    const string mappingFileList            = par.filenames[1];
+    const string covMappingFile             = par.filenames[2];
+    const string taxonomy                   = par.filenames[3];
+
+    const vector<string> ranks = par.testRank.empty()
+        ? vector<string>{"class", "order", "family", "genus", "species"}
+        : Util::split(par.testRank, ",");
+
+    const string names  = taxonomy + "/names.dmp";
+    const string nodes  = taxonomy + "/nodes.dmp";
+    const string merged = taxonomy + "/merged.dmp";
+
+    // Accession (version stripped outside CAMI, as the query names are) -> coverage.
+    unordered_map<string, float> assacc2cov;
+    {
+        ifstream covFile(covMappingFile);
+        if (!covFile.is_open()) {
+            cerr << "Error: cannot open coverage map " << covMappingFile << endl;
+            return 1;
+        }
+        string acc;
+        float cov = 0.0f;
+        while (covFile >> acc >> cov) {
+            if (par.testType != "cami") {
+                const size_t dot = acc.find('.');
+                if (dot != string::npos) {
+                    acc = acc.substr(0, dot);
+                }
+            }
+            assacc2cov[acc] = cov;
+        }
+    }
+    cout << "Coverage map loaded: " << assacc2cov.size() << " entries" << endl;
+
+    const auto loadList = [](const string & path, vector<string> & out) {
+        ifstream listFile(path);
+        if (!listFile.is_open()) {
+            return false;
+        }
+        string line;
+        while (getline(listFile, line)) {
+            if (!line.empty()) {
+                out.push_back(line);
+            }
+        }
+        return true;
+    };
+
+    vector<string> readClassificationFileNames;
+    vector<string> mappingFileNames;
+    if (!loadList(readClassificationFileList, readClassificationFileNames)) {
+        cerr << "Error: cannot open " << readClassificationFileList << endl;
+        return 1;
+    }
+    if (!loadList(mappingFileList, mappingFileNames)) {
+        cerr << "Error: cannot open " << mappingFileList << endl;
+        return 1;
+    }
+    // One answer sheet per classification file. A mismatch means the two lists are not the
+    // pairing the caller thinks they are, and every score after this would be against the
+    // wrong answers.
+    if (readClassificationFileNames.size() != mappingFileNames.size()) {
+        cerr << "Error: " << readClassificationFileNames.size() << " classification files but "
+             << mappingFileNames.size() << " answer sheets." << endl;
+        return 1;
+    }
+
+    const size_t numberOfFiles = readClassificationFileNames.size();
+    vector<GradeByCovResult> results(numberOfFiles);
+
+#ifdef OPENMP
+    omp_set_num_threads(par.threads);
+#endif
+
+#pragma omp parallel default(none), \
+    shared(results, ranks, numberOfFiles, mappingFileNames, readClassificationFileNames, \
+           assacc2cov, par, cout, cerr, names, nodes, merged)
+    {
+        unordered_map<string, int> assacc2taxid;
+        TaxonomyWrapper ncbiTaxonomy(names, nodes, merged, false);
+        const regex accessionRe("(GC[AF]_[0-9]+\\.[0-9]+)");
+        const vector<string> ranks_local = ranks;
+
+#pragma omp for schedule(dynamic)
+        for (size_t i = 0; i < numberOfFiles; ++i) {
+            assacc2taxid.clear();
+            const string & mappingFile = mappingFileNames[i];
+            const string & readClassificationFileName = readClassificationFileNames[i];
+
+            if (!LocalUtil::loadAnswerMapping(mappingFile, par.testType, assacc2taxid)) {
+                cerr << "Error: cannot open answer sheet " << mappingFile << endl;
+                continue;
+            }
+
+            ifstream readClassification(readClassificationFileName);
+            if (!readClassification.is_open()) {
+                cerr << "Error: cannot open " << readClassificationFileName << endl;
+                continue;
+            }
+
+            size_t numberOfClassifications = 0;
+            size_t numberWithoutCoverage = 0;
+            string resultLine;
+            smatch assacc;
+            while (getline(readClassification, resultLine, '\n')) {
+                if (resultLine.empty() || resultLine[0] == '#') {
+                    continue;
+                }
+                const vector<string> fields = Util::split(resultLine, "\t");
+
+                // Fatal for the same reason as in `grade`: a short line means the column
+                // indices do not match the file, and the score would be silently meaningless.
+                const size_t neededCols = static_cast<size_t>(
+                    par.readIdCol > par.taxidCol ? par.readIdCol : par.taxidCol) + 1;
+                if (fields.size() < neededCols) {
+                    cerr << "Error: " << readClassificationFileName << " has a line with "
+                         << fields.size() << " tab-separated fields, but --readid-col "
+                         << par.readIdCol << " --taxid-col " << par.taxidCol
+                         << " needs at least " << neededCols << "." << endl;
+                    cerr << "       The line was: " << resultLine << endl;
+                    exit(EXIT_FAILURE);
+                }
+                if (fields[par.taxidCol].empty() || !isdigit((unsigned char) fields[par.taxidCol][0])) {
+                    continue;
+                }
+
+                // The key the answer sheet and the coverage map are both indexed by. Same
+                // derivation as `grade`, except that a GTDB read id the accession regex does
+                // not match is skipped instead of indexing an empty match.
+                string key = fields[par.readIdCol];
+                if (par.testType == "gtdb" || par.testType == "over") {
+                    if (!regex_search(key, assacc, accessionRe)) {
+                        continue;
+                    }
+                    key = assacc[1].str();
+                    const size_t dot = key.find('.');
+                    if (dot != string::npos) {
+                        key = key.substr(0, dot);
+                    }
+                } else if (par.testType == "hiv" || par.testType == "hiv-ex") {
+                    key = key.substr(0, key.find('_'));
+                } else if (par.testType == "cami" || par.testType == "cami-long"
+                           || par.testType == "cami-euk") {
+                    key = key.substr(0, key.find('/'));
+                }
+
+                const auto covIt = assacc2cov.find(key);
+                if (covIt == assacc2cov.end()) {
+                    // The coverage map names the genomes of one query set. A read from
+                    // outside it has no band to sit in, so it is left out rather than
+                    // dropped into the lowest one.
+                    numberWithoutCoverage++;
+                    continue;
+                }
+                const size_t bin = covToBin(covIt->second);
+
+                const int classInt = stoi(fields[par.taxidCol]);
+                if (classInt != 0) {
+                    numberOfClassifications++;
+                }
+                const auto answerIt = assacc2taxid.find(key);
+                const TaxID rightAnswer = (answerIt == assacc2taxid.end()) ? 0 : answerIt->second;
+
+                for (const string & rank : ranks_local) {
+                    CountAtRank & count = results[i].bin2rank[bin][rank];
+                    if (par.testType == "over") {
+                        compareTaxon_overclassification(classInt, rightAnswer, ncbiTaxonomy, count, rank);
+                    } else if (par.testType == "hiv-ex") {
+                        compareTaxon_hivExclusion(classInt, 11676, count);
+                    } else if (par.testType == "cami-euk") {
+                        compareTaxonAtRank_CAMI_euk(classInt, rightAnswer, ncbiTaxonomy, count, rank);
+                    } else {
+                        compareTaxonAtRank_CAMI(classInt, rightAnswer, ncbiTaxonomy, count, rank);
+                    }
+                }
+            }
+            readClassification.close();
+
+            for (size_t bin = 0; bin < N_COV_BINS; ++bin) {
+                for (auto & rankCount : results[i].bin2rank[bin]) {
+                    if (rankCount.second.total > 0) {
+                        rankCount.second.calculate();
+                    }
+                }
+            }
+
+#pragma omp critical
+            {
+                cout << readClassificationFileName << endl;
+                cout << "The number of reads classified: " << numberOfClassifications << endl;
+                if (numberWithoutCoverage > 0) {
+                    cout << "The number of reads outside the coverage map: "
+                         << numberWithoutCoverage << " (outside every band)" << endl;
+                }
+            }
+        }
+    } // End of parallel region
+
+    cout << "Coverage\tRank";
+    for (size_t i = 0; i < results.size(); ++i) {
+        cout << "\tPrecision\tSensitivity\tF1";
+    }
+    cout << "\n";
+    for (size_t bin = 0; bin < N_COV_BINS; ++bin) {
+        for (const string & rank : ranks) {
+            cout << COV_LABELS[bin] << "\t" << rank;
+            for (const auto & result : results) {
+                const auto rankIt = result.bin2rank[bin].find(rank);
+                if (rankIt == result.bin2rank[bin].end() || rankIt->second.total == 0) {
+                    cout << "\tN/A\tN/A\tN/A";
+                    continue;
+                }
+                cout << "\t" << rankIt->second.precision
+                     << "\t" << rankIt->second.sensitivity
+                     << "\t" << rankIt->second.f1;
+            }
+            cout << "\n";
+        }
+    }
+    cout.flush();
+    return 0;
+}
+
 } // namespace grade_impl
 
 int grade(int argc, const char **argv, const Command &command) {
     return grade_impl::grade(argc, argv, command);
+}
+
+int gradeByCoverage(int argc, const char **argv, const Command &command) {
+    return grade_impl::gradeByCoverage(argc, argv, command);
 }
