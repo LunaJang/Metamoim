@@ -132,7 +132,7 @@ int gradeGroupByCoverage(int argc, const char **argv, const Command &command) {
 
 #pragma omp parallel default(none), \
     shared(results, ranks, N, mappingFiles, readGroupFiles, queryNameFiles, \
-           assacc2cov, par, cerr, names, nodes, merged)
+           assacc2cov, par, cerr, names, nodes, merged, COV_LABELS)
     {
         unordered_map<string, int> assacc2taxid;
         TaxonomyWrapper ncbiTax(names, nodes, merged, false);
@@ -217,6 +217,15 @@ int gradeGroupByCoverage(int argc, const char **argv, const Command &command) {
                     if (taxid < 0 || cov < 0.0f) continue;
                     covReads[covToBin(cov)].emplace_back(taxid, gId);
                 }
+            }
+
+            // How many reads each band holds. Without it a band's score cannot be read:
+            // the middle bands hold few genomes, so one of them moves the whole band and
+            // the number looks like a finding.
+            for (int bin = 0; bin < N_COV_BINS; bin++) {
+                auto cIt = covReads.find(bin);
+                cerr << "Reads in band " << COV_LABELS[bin] << ": "
+                     << (cIt == covReads.end() ? (size_t) 0 : cIt->second.size()) << endl;
             }
 
             // Phase 3: for each rank, iterate over coverage bins, build group/tax maps on the fly.

@@ -920,7 +920,7 @@ int gradeByCoverage(int argc, const char **argv, const Command & command) {
 
 #pragma omp parallel default(none), \
     shared(results, ranks, numberOfFiles, mappingFileNames, readClassificationFileNames, \
-           assacc2cov, par, cout, cerr, names, nodes, merged)
+           assacc2cov, par, cout, cerr, names, nodes, merged, COV_LABELS)
     {
         unordered_map<string, int> assacc2taxid;
         TaxonomyWrapper ncbiTaxonomy(names, nodes, merged, false);
@@ -946,6 +946,11 @@ int gradeByCoverage(int argc, const char **argv, const Command & command) {
 
             size_t numberOfClassifications = 0;
             size_t numberWithoutCoverage = 0;
+            // How many reads each band holds. Without it a band's score cannot be read:
+            // the middle bands hold few genomes, so one of them moves the whole band and
+            // the number looks like a finding.
+            std::array<uint64_t, N_COV_BINS> binReads;
+            binReads.fill(0);
             string resultLine;
             smatch assacc;
             while (getline(readClassification, resultLine, '\n')) {
@@ -999,6 +1004,7 @@ int gradeByCoverage(int argc, const char **argv, const Command & command) {
                     continue;
                 }
                 const size_t bin = covToBin(covIt->second);
+                binReads[bin]++;
 
                 const int classInt = stoi(fields[par.taxidCol]);
                 if (classInt != 0) {
@@ -1037,6 +1043,10 @@ int gradeByCoverage(int argc, const char **argv, const Command & command) {
                 if (numberWithoutCoverage > 0) {
                     cout << "The number of reads outside the coverage map: "
                          << numberWithoutCoverage << " (outside every band)" << endl;
+                }
+                for (size_t bin = 0; bin < N_COV_BINS; ++bin) {
+                    cout << "The number of reads in band " << COV_LABELS[bin] << ": "
+                         << binReads[bin] << endl;
                 }
             }
         }
